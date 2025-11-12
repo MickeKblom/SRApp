@@ -1,16 +1,13 @@
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QApplication, QCheckBox, QDialog, QSlider
+    QWidget, QLabel, QPushButton, QHBoxLayout, QVBoxLayout, QApplication, QCheckBox, QDialog, QSlider, QMessageBox
 )
 from PySide6.QtCore import Slot, Qt, QRect, QThread, Signal, QTimer
 from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QFont
 import numpy as np
 from ImageProcessing.inference import ImageInferencePipeline
-from ImageProcessing.image_utils import convert_cv_qt, generate_unique_image_id, save_yolo_predictions, save_segmentation_predictions, save_cnn_cropped, save_cnn_predictions
-from Interfaces.ODPredict import ODClassifierWrapper
+from ImageProcessing.image_utils import convert_cv_qt, generate_unique_image_id, save_yolo_predictions, save_cnn_cropped, save_cnn_predictions, save_new_pipeline_predictions
 from Frontend.settings_dialog import SettingsDialog
-#from Acquisition.camera_worker_webcam import WebcamWorker
-#from Acquisition.camera_worker import CameraWorker
-from Acquisition.camera_worker_tiscam import CameraWorker
+# Camera workers - will be imported conditionally based on availability
 from ImageProcessing.processing_worker import ProcessingWorker
 from Frontend.image_browser import ImageBrowserWindow
 from ImageProcessing.image_utils import generate_class_colors
@@ -26,22 +23,19 @@ class MainWindow(QWidget):
     liveStartRequested = Signal()
     liveStopRequested = Signal()
     exposureRequested = Signal(int)
+    gainRequested = Signal(int)
 
     processRequested = Signal(object, object)
-    segmParamsUpdated = Signal(dict)
     cnnParamsUpdated = Signal(dict)
 
-    def __init__(self):
+    def __init__(self, force_cpu=False, use_onnx=False, show_overlay=False):
         super().__init__()
+        self.force_cpu = force_cpu
+        self.use_onnx = use_onnx
+        self.show_overlay = show_overlay
         
        
-        # Segmentation and YOLO params dicts - initialize defaults (used by Settings)
-        self.segm_params = {
-            "confidence_threshold": 0.3,
-            "temperature": 1.5,
-            "min_area": 100,
-        }
-
+        # YOLO params dict - initialize defaults (used by Settings)
         self.yolo_params = {
             "seal": 0.3,
             "od": 0.3,
@@ -67,6 +61,7 @@ class MainWindow(QWidget):
         self.image_label.setAlignment(Qt.AlignCenter)
         # Label to show exposure time title
         self.exposure_label = QLabel("Exposure Time (µs):")
+        self.gain_label = QLabel("Gain:")
         
         # Load the guideline pixmap once and scale for display
         self.guideline_pixmap = QPixmap(r"D:\NewApplication\Frontend\example_img.jpg")
@@ -78,9 +73,6 @@ class MainWindow(QWidget):
         self.live_mode_button = QCheckBox("Start Live Mode")
         self.capture_button = QPushButton("Capture Image")
         self.settings_button = QPushButton("Settings")
-
-        self.toggle_predict_segm = QCheckBox("Enable Segm Prediction")
-        self.toggle_predict_segm.setChecked(False)  # Default off
 
         self.toggle_predict_cnn = QCheckBox("Enable CNN Classification")
         self.toggle_predict_cnn.setChecked(False)
@@ -99,7 +91,7 @@ class MainWindow(QWidget):
 
 
         self.open_browser_button = QPushButton("Open Image Browser")
-        # Slider creation
+        # Exposure slider creation
         self.exposure_slider = QSlider(Qt.Horizontal)
         self.exposure_slider.setMinimum(100)
         self.exposure_slider.setMaximum(150000)
@@ -109,6 +101,17 @@ class MainWindow(QWidget):
         self.exposure_slider.setTickPosition(QSlider.TicksBelow)
         # Label to show the current value of the slider
         self.exposure_value_label = QLabel(str(self.exposure_slider.value()))
+        
+        # Gain slider creation
+        self.gain_slider = QSlider(Qt.Horizontal)
+        self.gain_slider.setMinimum(0)
+        self.gain_slider.setMaximum(100)
+        self.gain_slider.setSingleStep(1)
+        self.gain_slider.setValue(0)  # default value
+        self.gain_slider.setTickInterval(10)
+        self.gain_slider.setTickPosition(QSlider.TicksBelow)
+        # Label to show the current value of the gain slider
+        self.gain_value_label = QLabel(str(self.gain_slider.value()))
 
         # Create the toggle button
         self.toggle_save_predictions = QPushButton("Save Predictions", self)
@@ -147,7 +150,6 @@ class MainWindow(QWidget):
         row1.addWidget(self.capture_button)
 
         row2 = QHBoxLayout()
-        row2.addWidget(self.toggle_predict_segm)
         row2.addWidget(self.toggle_predict_cnn)
         row2.addWidget(self.toggle_predict_yolo)
         row2.addWidget(self.open_browser_button)
@@ -160,6 +162,9 @@ class MainWindow(QWidget):
         row3.addWidget(self.exposure_label)
         row3.addWidget(self.exposure_slider)
         row3.addWidget(self.exposure_value_label)
+        row3.addWidget(self.gain_label)
+        row3.addWidget(self.gain_slider)
+        row3.addWidget(self.gain_value_label)
         row3.addWidget(self.toggle_guideline)
         row3.addWidget(self.toggle_save_predictions)
 
@@ -183,7 +188,11 @@ class MainWindow(QWidget):
         self.open_browser_button.clicked.connect(self.open_browser)
         # Ensure cnn_params exists before connecting debug toggle
         if not hasattr(self, 'cnn_params') or not isinstance(getattr(self, 'cnn_params'), dict):
-            self.cnn_params = {"cnn_threshold": 0.5, "debug_show_inputs": False}
+            self.cnn_params = {
+                "cnn_threshold": 0.5, 
+                "debug_show_inputs": False,
+                "heatmap_threshold": 0.8  # Heatmap point predictor threshold
+            }
         self.settings_button.clicked.connect(self.open_settings_dialog)
         self.debug_cnn_checkbox.toggled.connect(self.on_debug_cnn_toggled)
 
@@ -191,18 +200,46 @@ class MainWindow(QWidget):
         self.capture_button.clicked.connect(self.on_snap_clicked)
         self.live_mode_button.toggled.connect(self.on_live_toggled)
         self.exposure_slider.valueChanged.connect(self.on_exposure_changed)
+        self.gain_slider.valueChanged.connect(self.on_gain_changed)
 
         # ---------- Threads & Worker ----------
         self.cam_thread = QThread(self)
-        #self.camera = WebcamWorker(width=640, height=640, exposure_us=29000, timeout_ms=1000)
-        self.camera = CameraWorker(width=640, height=640, exposure_us=29000, timeout_ms=1000)
+        # Use TIS camera with GStreamer (requires tiscamera SDK and PyGObject)
+        from Acquisition.camera_worker_tiscam import CameraWorker
+        # Serial number from CAMERA_MINIMAL_SETUP.md (default: 27420574)
+        # Update this if your camera has a different serial number
+        self.camera = CameraWorker(width=640, height=640, exposure_us=29000, timeout_ms=5000, serial="27420574")
         self.camera.moveToThread(self.cam_thread)
         self.proc_thread = QThread(self)
+        # Model paths for new pipeline
+        import os
+        # OD Cropper model
+        od_cropper_path = "Models/CNN/best_od_cropper_epoch90.pt"
+        if not os.path.exists(od_cropper_path):
+            print(f"[WARN] OD Cropper model not found at: {od_cropper_path}")
+        
+        # Heatmap Point Predictor model
+        heatmap_point_predictor_path = "Models/CNN/checkpoint_epoch108.pt"
+        if not os.path.exists(heatmap_point_predictor_path):
+            print(f"[WARN] Heatmap Point Predictor model not found at: {heatmap_point_predictor_path}")
+        
+        # Strip Classifier model
+        strip_classifier_path = "Models/CNN/best_strip_classifier.pth"
+        if not os.path.exists(strip_classifier_path):
+            print(f"[WARN] Strip Classifier model not found at: {strip_classifier_path}")
+        
+        # YOLO model (independent, not used in CNN pipeline)
+        yolo_model_path = "Models/YOLO/best.pt"
+        
         self.processor = ProcessingWorker(
-            segm_model_path="Models/Segmentation/best.pth",
-            cnn_model_path="Models/CNN/bestCheckpoint2.pth",
-            yolo_model_path="Models/YOLO/best.pt",
-            warmup=True
+            od_cropper_path=od_cropper_path,
+            heatmap_point_predictor_path=heatmap_point_predictor_path,
+            strip_classifier_path=strip_classifier_path,
+            yolo_model_path=yolo_model_path,
+            warmup=True,
+            force_cpu=self.force_cpu,
+            use_onnx=self.use_onnx,
+            show_overlay=self.show_overlay
         )
         self.processor.moveToThread(self.proc_thread)
 
@@ -213,6 +250,7 @@ class MainWindow(QWidget):
         # UI → Worker (queued)
         self.snapRequested.connect(self.camera.capture_frame, type=Qt.QueuedConnection)
         self.exposureRequested.connect(self.camera.set_exposure, type=Qt.QueuedConnection)
+        self.gainRequested.connect(self.camera.set_gain, type=Qt.QueuedConnection)
 
         # UI → Processor (queued)
         self.processRequested.connect(self.processor.process, type=Qt.QueuedConnection)
@@ -228,7 +266,6 @@ class MainWindow(QWidget):
         self.processor.ready.connect(lambda: print("Processor ready"))
 
         # UI → Processor params (queued)
-        self.segmParamsUpdated.connect(self.processor.update_segm_params, type=Qt.QueuedConnection)
         self.cnnParamsUpdated.connect(self.processor.update_cnn_params, type=Qt.QueuedConnection)
 
 
@@ -276,27 +313,41 @@ class MainWindow(QWidget):
     @Slot(int)
     def on_exposure_changed(self, value: int):
         self.exposure_value_label.setText(str(value))
-        # Send to camera thread
+        # Send to camera thread (only when slider is released, not on every drag)
+        # Use valueChanged signal which fires on release
         self.exposureRequested.emit(int(value))
+    
+    @Slot(int)
+    def on_gain_changed(self, value: int):
+        self.gain_value_label.setText(str(value))
+        # Send to camera thread
+        self.gainRequested.emit(int(value))
+    
 
     # ---------- Camera → UI ----------
     @Slot(object)
     def on_frame_captured(self, packet: FramePacket):
         """UI thread: forward to processing worker with current flags."""
         want_cnn = self.toggle_predict_cnn.isChecked()
-        want_segm = self.toggle_predict_segm.isChecked() or want_cnn  # CNN requires a mask
+        want_yolo = self.toggle_predict_yolo.isChecked()  # YOLO is now completely independent
         flags = ProcessFlags(
-            predict_segm=want_segm,
             predict_class=want_cnn,
-            predict_yolo=self.toggle_predict_yolo.isChecked(),
+            predict_yolo=want_yolo,
             live=self.live_mode_button.isChecked(),
         )
+        if want_cnn:
+            print(f"[INFO] Frame captured - using new pipeline (OD Cropper -> Heatmap -> RANSAC -> Strip Classifier)")
+        if want_yolo:
+            print(f"[INFO] Frame captured - YOLO detection (independent)")
         self.processRequested.emit(packet, flags)
 
 
     @Slot(str)
     def on_error(self, msg: str):
         print("[ERROR]", msg)
+        # Show error in a message box for critical camera errors
+        if "camera" in msg.lower() or "not initialized" in msg.lower() or "pygobject" in msg.lower():
+            QMessageBox.warning(self, "Camera Error", f"Camera Error:\n{msg}\n\nPlease check your camera connection and drivers.")
 
     # ---------- Optional: close cleanly ----------
     def closeEvent(self, event):
@@ -330,11 +381,18 @@ class MainWindow(QWidget):
         acq_s = out.acq_ms / 1000.0
         proc_s = out.proc_ms / 1000.0
         # Map class prediction (0->OK, 1->SHORT) to display text
-        pred_cls = out.results.get('class_prediction', None)
-        if pred_cls is not None:
-            self.current_predicted_class = "SHORT" if int(pred_cls) == 1 else "OK"
+        # New pipeline returns classification_result dict, old format was just class_id
+        classification_result = out.results.get('classification_result', None)
+        if classification_result is not None:
+            # New format: dictionary with 'prediction', 'class_id', etc.
+            self.current_predicted_class = classification_result.get('prediction', '')
         else:
-            self.current_predicted_class = ""
+            # Fallback to old format
+            pred_cls = out.results.get('class_prediction', None)
+            if pred_cls is not None:
+                self.current_predicted_class = "SHORT" if int(pred_cls) == 1 else "OK"
+            else:
+                self.current_predicted_class = ""
 
         self.update_image(out.overlay_bgr, out.acq_ms, out.proc_ms)
 
@@ -368,19 +426,28 @@ class MainWindow(QWidget):
             frame = out.raw_bgr
             if out.results.get('yolo_detections') is not None:
                 save_yolo_predictions(frame, out.results['yolo_detections'], base_path, image_id)
-            if out.results.get('segmentation_mask') is not None:
-                save_segmentation_predictions(frame, out.results['segmentation_mask'], base_path, image_id)
             if out.results.get('cropped_img') is not None and out.results.get('cropped_mask') is not None:
                 save_cnn_cropped(out.results['cropped_img'], out.results['cropped_mask'], base_path, image_id)
-            # Save CNN predictions (cropped and resized images/masks) in OK/shorts folders
-            if (out.results.get('cnn_input_img') is not None and 
-                out.results.get('cnn_input_mask') is not None and 
-                out.results.get('class_prediction') is not None):
+            # Save CNN predictions (unwrapped strip and classification) in OK/shorts folders
+            classification_result = out.results.get('classification_result', None)
+            if (out.results.get('unwrapped_strip') is not None and 
+                classification_result is not None):
+                # Use unwrapped_strip as the input image and class_id from classification_result
                 save_cnn_predictions(
-                    out.results['cnn_input_img'], 
-                    out.results['cnn_input_mask'], 
-                    out.results['class_prediction'], 
+                    out.results['unwrapped_strip'], 
+                    None,  # No mask for new pipeline
+                    classification_result.get('class_id', 0), 
                     base_path, 
+                    image_id
+                )
+            # Save new pipeline predictions (point predictor + RANSAC) as segmentation masks
+            if (out.results.get('ransac_params') is not None and 
+                out.results.get('od_bbox') is not None):
+                save_new_pipeline_predictions(
+                    frame,
+                    out.results['od_bbox'],
+                    out.results['ransac_params'],
+                    base_path,
                     image_id
                 )
 
@@ -391,7 +458,6 @@ class MainWindow(QWidget):
 
         # Housekeeping for single snap
         self._snap_in_progress = False
-        self.toggle_predict_segm.setEnabled(True)
         self.toggle_predict_cnn.setEnabled(True)
         self.toggle_predict_yolo.setEnabled(True)
 
@@ -587,23 +653,30 @@ class MainWindow(QWidget):
     def on_debug_cnn_toggled(self, enabled: bool):
         # Update worker param and show/hide panel
         if not hasattr(self, 'cnn_params') or not isinstance(getattr(self, 'cnn_params'), dict):
-            self.cnn_params = {"cnn_threshold": 0.5, "debug_show_inputs": False}
+            self.cnn_params = {
+                "cnn_threshold": 0.5, 
+                "debug_show_inputs": False,
+                "heatmap_threshold": 0.1
+            }
         self.cnn_params["debug_show_inputs"] = bool(enabled)
         self.cnnParamsUpdated.emit(dict(self.cnn_params))
         self.right_panel_container.setVisible(bool(enabled))
+    
 
 
     def open_settings_dialog(self):
         if not hasattr(self, 'cnn_params') or not isinstance(getattr(self, 'cnn_params'), dict):
-            self.cnn_params = {"cnn_threshold": 0.5, "debug_show_inputs": False}
-        dlg = SettingsDialog(segm_params=self.segm_params, yolo_params=self.yolo_params, cnn_params=self.cnn_params, parent=self)
+            self.cnn_params = {
+                "cnn_threshold": 0.5, 
+                "debug_show_inputs": False,
+                "heatmap_threshold": 0.1
+            }
+        dlg = SettingsDialog(yolo_params=self.yolo_params, cnn_params=self.cnn_params, parent=self)
         if dlg.exec() == QDialog.Accepted:
-            segm_updated, yolo_updated, cnn_updated = dlg.get_params()
-            self.segm_params.update(segm_updated)
+            yolo_updated, cnn_updated = dlg.get_params()
             self.yolo_params.update(yolo_updated)
             self.cnn_params.update(cnn_updated)
-            # Propagate segmentation params to processing pipeline (thread-safe)
-            self.segmParamsUpdated.emit(dict(self.segm_params))
+            # Propagate CNN params to processing pipeline (thread-safe)
             self.cnnParamsUpdated.emit(dict(self.cnn_params))
             # Show/hide right panel based on debug flag
             dbg = bool(self.cnn_params.get("debug_show_inputs", False))
@@ -617,19 +690,6 @@ class MainWindow(QWidget):
         self.image_browser.raise_()
         self.image_browser.activateWindow()
     
-    def create_segmentation_overlay(self, frame, mask):
-        unique_classes = np.unique(mask)
-        print("Unique classes in mask:", unique_classes)
-        assert np.all(np.isin(unique_classes, list(self.class_colors.keys()))), "Mask contains invalid class IDs."
-        
-        overlay = np.zeros((*mask.shape, 3), dtype=np.uint8)
-        for class_id, color in self.class_colors.items():
-            overlay[mask == class_id] = color
-
-        # Resize overlay to match frame dimensions
-        overlay = cv2.resize(overlay, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
-
-        return cv2.addWeighted(frame, 1 - self.overlay_intensity, overlay, self.overlay_intensity, 0)
 
 
 if __name__ == "__main__":

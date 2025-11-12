@@ -2,23 +2,15 @@ from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QSlider
 from PySide6.QtCore import Qt
 
 class SettingsDialog(QDialog):
-    def __init__(self, segm_params=None, yolo_params=None, cnn_params=None, parent=None):
+    def __init__(self, yolo_params=None, cnn_params=None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.segm_params = segm_params or {}
+        # Make the dialog wider
+        self.setMinimumWidth(600)
         self.yolo_params = yolo_params or {}
         self.cnn_params = cnn_params or {}
 
         self.layout = QVBoxLayout(self)
-
-        # Create Segmentation sliders
-        self.segmentation_sliders = {}
-        # Store per-parameter conversion so get_params can map back to correct types/ranges
-        self._segm_slider_kinds = {}
-        self.layout.addWidget(QLabel("Segmentation Settings"))
-        for param_name, value in self.segm_params.items():
-            slider_widget = self.create_slider(param_name, value)
-            self.layout.addWidget(slider_widget)
 
         # Create YOLO sliders
         self.yolo_sliders = {}
@@ -28,12 +20,15 @@ class SettingsDialog(QDialog):
             slider_widget = self.create_slider(param_name, value)
             self.layout.addWidget(slider_widget)
 
-        # Create CNN sliders (e.g., classification threshold)
+        # Create CNN sliders (e.g., classification threshold, heatmap threshold)
         self.cnn_sliders = {}
         self._cnn_slider_kinds = {}
         if self.cnn_params:
             self.layout.addWidget(QLabel("CNN Classification Settings"))
-            for param_name, value in self.cnn_params.items():
+            # Filter out non-slider params (like debug_show_inputs)
+            slider_params = {k: v for k, v in self.cnn_params.items() 
+                           if k not in ["debug_show_inputs"]}
+            for param_name, value in slider_params.items():
                 slider_widget = self.create_slider(param_name, value)
                 self.layout.addWidget(slider_widget)
 
@@ -96,10 +91,7 @@ class SettingsDialog(QDialog):
         layout.addWidget(value_label)
 
         # Store slider for later retrieval
-        if name in self.segm_params:
-            self.segmentation_sliders[name] = slider
-            self._segm_slider_kinds[name] = kind
-        elif name in self.yolo_params:
+        if name in self.yolo_params:
             # YOLO thresholds: 0.00..1.00
             slider.setMinimum(0)
             slider.setMaximum(100)
@@ -124,17 +116,6 @@ class SettingsDialog(QDialog):
 
 
     def get_params(self):
-        # Map sliders back to param values using the stored kinds
-        segm_updated = {}
-        for k, slider in self.segmentation_sliders.items():
-            kind = self._segm_slider_kinds.get(k, "float01")
-            if kind == "int":
-                segm_updated[k] = int(slider.value())
-            elif kind == "float100":
-                segm_updated[k] = slider.value() / 100.0
-            else:  # float01
-                segm_updated[k] = slider.value() / 100.0
-
         yolo_updated = {k: slider.value() / 100.0 for k, slider in self.yolo_sliders.items()}
         cnn_updated = {k: slider.value() / 100.0 for k, slider in self.cnn_sliders.items()}
-        return segm_updated, yolo_updated, cnn_updated
+        return yolo_updated, cnn_updated

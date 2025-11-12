@@ -20,11 +20,11 @@ class ImageBrowserWindow(QWidget):
         self.left_button = QPushButton("← Previous")
         self.right_button = QPushButton("Next →")
         self.select_folder_button = QPushButton("Select Folder")
-        self.toggle_segm = QCheckBox("Predict Segm + CNN")
         self.toggle_yolo = QCheckBox("Predict YOLO")
+        self.toggle_cnn = QCheckBox("Predict CNN")
 
-        self.toggle_segm.setChecked(True)
         self.toggle_yolo.setChecked(False)
+        self.toggle_cnn.setChecked(True)
 
         # Image display label
         self.image_label = QLabel("No image loaded")
@@ -41,8 +41,8 @@ class ImageBrowserWindow(QWidget):
         controls_layout.addWidget(self.left_button)
         controls_layout.addWidget(self.right_button)
         controls_layout.addWidget(self.select_folder_button)
-        controls_layout.addWidget(self.toggle_segm)
         controls_layout.addWidget(self.toggle_yolo)
+        controls_layout.addWidget(self.toggle_cnn)
 
         main_layout = QVBoxLayout(self)
         main_layout.addLayout(controls_layout)
@@ -53,8 +53,8 @@ class ImageBrowserWindow(QWidget):
         self.left_button.clicked.connect(self.previous_image)
         self.right_button.clicked.connect(self.next_image)
         self.select_folder_button.clicked.connect(self.select_folder_dialog)
-        self.toggle_segm.stateChanged.connect(self.show_image)
         self.toggle_yolo.stateChanged.connect(self.show_image)
+        self.toggle_cnn.stateChanged.connect(self.show_image)
 
         self.images = []
         self.current_index = 0
@@ -107,21 +107,15 @@ class ImageBrowserWindow(QWidget):
 
         overlayed_img = frame.copy()
         # Check if pipeline is available and either toggle is enabled
-        if self.pipeline and (self.toggle_segm.isChecked() or self.toggle_yolo.isChecked()):
+        if self.pipeline and (self.toggle_cnn.isChecked() or self.toggle_yolo.isChecked()):
             results = self.pipeline.process_image(
                 frame,
-                predict_segm=self.toggle_segm.isChecked(),
-                predict_class=True,
+                predict_class=self.toggle_cnn.isChecked(),
                 predict_yolo=self.toggle_yolo.isChecked()
             )
-            if results.get('segmentation_mask') is not None:
-                try:
-                    overlayed_img = self.pipeline.segm_model.create_segmentation_overlay(overlayed_img, results['segmentation_mask'])
-                except Exception:
-                    pass
             if results.get('yolo_detections') is not None:
                 try:
-                    overlayed_img = self.pipeline.yolo_model.create_detection_overlay(overlayed_img, results['yolo_detections'])
+                    overlayed_img = self.pipeline.yolo_model.create_detections_overlay(overlayed_img, results['yolo_detections'])
                 except Exception:
                     pass
         else:
@@ -160,10 +154,10 @@ class ImageBrowserWindow(QWidget):
         font.setBold(True)
         painter.setFont(font)
 
-        if self.toggle_segm.isChecked():
+        if self.toggle_cnn.isChecked():
             painter.setPen(QColor(0, 255, 0))
             painter.drawRect(int(w * 0.1), int(h * 0.1), int(w * 0.3), int(h * 0.3))
-            painter.drawText(int(w * 0.12), int(h * 0.1) + 20, "Segm + CNN")
+            painter.drawText(int(w * 0.12), int(h * 0.1) + 20, "CNN")
 
         if self.toggle_yolo.isChecked():
             painter.setPen(QColor(255, 0, 0))

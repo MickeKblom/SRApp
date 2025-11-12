@@ -7,7 +7,11 @@ import datetime
 import json
 import cv2
 from shapely.geometry import Polygon
-from scipy.ndimage import binary_opening, binary_closing, gaussian_filter
+from scipy.ndimage import binary_opening, binary_closing, gaussian_filter, label
+try:
+    from skimage.measure import regionprops
+except ImportError:
+    from scipy.ndimage.measurements import regionprops
 import torchvision.transforms.functional as TF
 import torch.nn.functional as F
 import torch
@@ -323,6 +327,70 @@ def save_segmentation_predictions(image_np, mask_np, base_path, image_id):
         json.dump(coco_json, f, indent=2)
     print(f"Saved COCO annotations JSON with {len(coco_json['annotations'])} annotations.")
 
+
+def save_new_pipeline_predictions(image_np, od_bbox, ransac_params, base_path, image_id):
+    """
+    Save predictions from new pipeline (point predictor + RANSAC) as segmentation masks.
+    Creates a mask from the band_mask (area between RANSAC circles) and saves like segmentation.
+    
+    Args:
+        image_np: Original full image (BGR numpy array)
+        od_bbox: OD bounding box (x1, y1, x2, y2) in original image coordinates
+        ransac_params: Dictionary with RANSAC parameters including band_mask, upper/lower centers/radii
+        base_path: Base directory path for saving
+        image_id: Unique identifier for the image
+    """
+    if ransac_params is None:
+        print("[WARN] Cannot save new pipeline predictions: ransac_params is None")
+        return
+    
+    # Extract parameters
+    x1, y1, x2, y2 = od_bbox
+    crop_w = x2 - x1
+    crop_h = y2 - y1
+    
+    # Get band_mask from ransac_params (this is in resized 512x224 coordinates)
+    band_mask_resized = ransac_params.get('band_mask')
+    if band_mask_resized is None:
+        # Create mask from RANSAC circles if band_mask not available
+        upper_center = ransac_params.get('upper_center')
+        lower_center = ransac_params.get('lower_center')
+        upper_radius = ransac_params.get('upper_radius')
+        lower_radius = ransac_params.get('lower_radius')
+        xs = ransac_params.get('xs', [])
+        
+        if upper_center and lower_center and upper_radius and lower_radius:
+            # Create mask in resized coordinates (512x224)
+            h_resized, w_resized = 224, 512
+            yy, xx = np.mgrid[0:h_resized, 0:w_resized]
+            du = np.hypot(xx - upper_center[0], yy - upper_center[1])
+            dl = np.hypot(xx - lower_center[0], yy - lower_center[1])
+            x_min, x_max = int(min(xs)), int(max(xs))
+            band_x = (xx >= x_min) & (xx <= x_max)
+            band_mask_resized = ((dl <= lower_radius) & (du >= upper_radius) & band_x).astype(np.uint8)
+        else:
+            print("[WARN] Cannot create mask: missing RANSAC parameters")
+            return
+    
+    # Scale mask from resized (512x224) to original crop size
+    scale_x = crop_w / 512.0
+    scale_y = crop_h / 224.0
+    
+    # Resize band_mask to crop size
+    band_mask_crop = cv2.resize(band_mask_resized, (crop_w, crop_h), interpolation=cv2.INTER_NEAREST)
+    
+    # Create full image mask (same size as original image)
+    h_full, w_full = image_np.shape[:2]
+    mask_full = np.zeros((h_full, w_full), dtype=np.uint8)
+    
+    # Place the crop mask at the OD bbox location
+    mask_full[y1:y2, x1:x2] = band_mask_crop * 255  # Scale to 0-255
+    
+    # Save using the same function as segmentation
+    save_segmentation_predictions(image_np, mask_full, base_path, image_id)
+    print(f"[INFO] Saved new pipeline prediction as segmentation mask: {image_id}")
+
+
 def save_cnn_cropped(cropped_img_np, cropped_mask_np, base_path, image_id):
     # This function is now just a placeholder since save_cnn_predictions handles everything
     # The cropped data is passed directly to save_cnn_predictions which does the proper saving
@@ -334,8 +402,8 @@ def save_cnn_predictions(cnn_input_img, cnn_input_mask, class_prediction, base_p
     Save CNN predictions (cropped and resized images and masks) in appropriate folders based on prediction.
     
     Args:
-        cnn_input_img: torch.Tensor [C, H, W] - the resized image input to CNN
-        cnn_input_mask: torch.Tensor [H, W] - the resized mask input to CNN  
+        cnn_input_img: torch.Tensor [C, H, W] or numpy array [H, W, C] - the resized image input to CNN
+        cnn_input_mask: torch.Tensor [H, W] or numpy array [H, W] or None - the resized mask input to CNN (optional for new pipeline)
         class_prediction: int - 0 for OK, 1 for shorts
         base_path: str - base directory path
         image_id: str - unique identifier for the image
@@ -351,16 +419,25 @@ def save_cnn_predictions(cnn_input_img, cnn_input_mask, class_prediction, base_p
                 img_np = img_np.astype(np.uint8)
     else:
         img_np = cnn_input_img
-    
-    if isinstance(cnn_input_mask, torch.Tensor):
-        mask_np = cnn_input_mask.cpu().numpy()
-        if mask_np.dtype != np.uint8:
-            if mask_np.max() <= 1.0:
-                mask_np = (mask_np * 255).astype(np.uint8)
+        # Ensure it's uint8
+        if img_np.dtype != np.uint8:
+            if img_np.max() <= 1.0:
+                img_np = (img_np * 255).astype(np.uint8)
             else:
-                mask_np = mask_np.astype(np.uint8)
-    else:
-        mask_np = cnn_input_mask
+                img_np = img_np.astype(np.uint8)
+    
+    # Handle mask (optional for new pipeline)
+    mask_np = None
+    if cnn_input_mask is not None:
+        if isinstance(cnn_input_mask, torch.Tensor):
+            mask_np = cnn_input_mask.cpu().numpy()
+            if mask_np.dtype != np.uint8:
+                if mask_np.max() <= 1.0:
+                    mask_np = (mask_np * 255).astype(np.uint8)
+                else:
+                    mask_np = mask_np.astype(np.uint8)
+        else:
+            mask_np = cnn_input_mask
     
     # Convert BGR to RGB for saved images only
     if img_np.shape[2] == 3:  # If it's a color image
@@ -374,14 +451,16 @@ def save_cnn_predictions(cnn_input_img, cnn_input_mask, class_prediction, base_p
     # Create directories
     cnn_dir = os.path.join(base_path, "CNN", folder_name)
     images_dir = os.path.join(cnn_dir, "images")
-    masks_dir = os.path.join(cnn_dir, "masks")
-    
     ensure_dir(images_dir)
-    ensure_dir(masks_dir)
     
-    # Save image and mask
+    # Save image
     Image.fromarray(img_np_rgb).save(os.path.join(images_dir, f"{image_id}.png"))
-    Image.fromarray(mask_np).save(os.path.join(masks_dir, f"{image_id}.png"))
+    
+    # Save mask if available (optional for new pipeline)
+    if mask_np is not None:
+        masks_dir = os.path.join(cnn_dir, "masks")
+        ensure_dir(masks_dir)
+        Image.fromarray(mask_np).save(os.path.join(masks_dir, f"{image_id}.png"))
     
     print(f"Saved CNN prediction to {folder_name} folder: {image_id}.png (prediction: {class_prediction})")
 

@@ -9,7 +9,6 @@ torch
 torchvision
 matplotlib
 pycocotools
-segmentation-models-pytorch==0.3.0
 ultralytics
 scipy
 scikit-image
@@ -17,3 +16,6 @@ scikit-learn
 Pillow
 pathlib
 shapely
+# PyGObject (GStreamer bindings) - usually installed via system package (python3-gi)
+# On Linux: sudo apt install python3-gi python3-gi-cairo gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0
+# If installing via pip: PyGObject (may require system dependencies first)

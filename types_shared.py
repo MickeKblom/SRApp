@@ -12,10 +12,8 @@ class FramePacket:
 @dataclass
 class ProcessFlags:
     live: bool                      # helps the processor decide to drop/skip
-    predict_segm: bool = False
     predict_class: bool = False
     predict_yolo: bool = False
-    postprocess_mask: bool = False
 
 @dataclass
 class ProcessedResult:

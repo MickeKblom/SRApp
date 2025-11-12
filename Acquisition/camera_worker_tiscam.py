@@ -17,6 +17,12 @@ def _ensure_gi():
     if _GI_IMPORTED:
         return
     try:
+        # Set GStreamer plugin path so tcambin can be found
+        gst_plugin_path = "/usr/lib/gstreamer-1.0"
+        current_path = os.environ.get("GST_PLUGIN_PATH", "")
+        if gst_plugin_path not in current_path:
+            os.environ["GST_PLUGIN_PATH"] = f"{gst_plugin_path}:{current_path}" if current_path else gst_plugin_path
+        
         import gi  # type: ignore
         gi.require_version('Gst', '1.0')
         try:
@@ -102,11 +108,12 @@ class CameraWorker(QObject):
     error = Signal(str)
     frame_captured = Signal(object)  # FramePacket
 
-    def __init__(self, width: int = 640, height: int = 640, exposure_us: int = 29000, timeout_ms: int = 5000, serial: str = "27420574"):
+    def __init__(self, width: int = 640, height: int = 640, exposure_us: int = 29000, timeout_ms: int = 5000, serial: str = "27420574", gain: int = 0):
         super().__init__()
         self.width = width
         self.height = height
         self.exposure_us = exposure_us
+        self.gain = gain
         self.timeout = timeout_ms
         self.serial = serial
 
@@ -175,6 +182,134 @@ class CameraWorker(QObject):
         if self._source is None:
             raise RuntimeError("Camera not initialized.")
 
+        Gst = self._Gst
+        Tcam = self._Tcam
+        
+        # Method 1: Try setting properties directly on tcambin element using tcam-properties structure
+        # The tcambin element accepts a Gst.Structure with property name-value pairs
+        try:
+            # Create structure with exposure settings
+            # Format: structure with field names matching TIS property names
+            exposure_props = Gst.Structure.new_empty('tcam-properties')
+            
+            # Try setting exposure properties directly in the structure
+            # TIS cameras use property names like "Exposure Auto" and "Exposure Time (us)"
+            exposure_set = False
+            
+            # First disable auto exposure
+            for auto_name in ["Exposure Auto", "Exposure_Auto"]:
+                try:
+                    exposure_props.set_value(auto_name, False)
+                    print(f"[DEBUG] Set {auto_name} = False")
+                except Exception:
+                    pass
+            
+            # Then set exposure time
+            for time_name in ["Exposure Time (us)", "ExposureTime", "Exposure Time", "Exposure"]:
+                try:
+                    exposure_props.set_value(time_name, int(exposure_us))
+                    exposure_set = True
+                    print(f"[INFO] Set exposure via tcam-properties: {time_name} = {exposure_us}")
+                    break
+                except Exception as e:
+                    print(f"[DEBUG] Failed to set {time_name}: {e}")
+                    continue
+            
+            if exposure_set:
+                self._source.set_property('tcam-properties', exposure_props)
+                return
+        except Exception as e:
+            print(f"[DEBUG] Failed to set exposure via tcam-properties structure: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        # Method 2: Try getting property provider from tcambin
+        provider = None
+        if isinstance(self._source, Gst.Bin):
+            try:
+                provider = self._source.get_by_interface(Tcam.PropertyProvider.__gtype__)
+                if provider is None:
+                    iterator = self._source.iterate_recurse()
+                    if iterator:
+                        while True:
+                            result, elem = iterator.next()
+                            if result == Gst.IteratorResult.DONE:
+                                break
+                            if result == Gst.IteratorResult.OK:
+                                try:
+                                    if elem.query_interface(Tcam.PropertyProvider.__gtype__):
+                                        provider = elem
+                                        break
+                                except Exception:
+                                    pass
+            except Exception as e:
+                print(f"[DEBUG] Failed to get provider from Bin: {e}")
+        
+        if provider is None:
+            raise RuntimeError("TIS property provider not available. Check tiscamera installation.")
+        
+        # Check what methods are available
+        if not hasattr(provider, 'set_tcam_property'):
+            if hasattr(provider, 'set_property'):
+                print(f"[DEBUG] Using set_property instead of set_tcam_property")
+            else:
+                raise RuntimeError("TIS property provider does not have set_tcam_property or set_property method.")
+
+        # Disable auto exposure, then set manual exposure time in microseconds
+        # Try both set_tcam_property (TIS API) and set_property (GStreamer API)
+        use_gstreamer_props = hasattr(provider, 'set_property') and not hasattr(provider, 'set_tcam_property')
+        
+        if use_gstreamer_props:
+            # Use GStreamer property API
+            try:
+                provider.set_property("exposure-auto", False)
+            except Exception:
+                try:
+                    provider.set_property("exposure_auto", False)
+                except Exception:
+                    pass  # Some cameras don't support this
+            
+            # Try common property names for exposure time (µs)
+            exposure_set = False
+            for name in ("exposure-time", "exposure_time", "exposure-time-us", "exposure"):
+                try:
+                    provider.set_property(name, int(exposure_us))
+                    exposure_set = True
+                    print(f"[INFO] Set exposure using GStreamer property '{name}'")
+                    break
+                except Exception as e:
+                    continue
+            if not exposure_set:
+                raise RuntimeError("Failed to set exposure time using GStreamer properties.")
+        else:
+            # Use TIS API
+            try:
+                provider.set_tcam_property("Exposure Auto", False)
+            except Exception:
+                # Some older stacks might use different naming
+                try:
+                    provider.set_tcam_property("Exposure_Auto", False)
+                except Exception as e:
+                    raise RuntimeError(f"Failed to disable auto exposure: {e}")
+
+            # Try common property names for exposure time (µs)
+            exposure_set = False
+            for name in ("Exposure Time (us)", "ExposureTime", "Exposure Time", "Exposure"):
+                try:
+                    provider.set_tcam_property(name, int(exposure_us))
+                    exposure_set = True
+                    print(f"[INFO] Set exposure using TIS property '{name}'")
+                    break
+                except Exception:
+                    continue
+            if not exposure_set:
+                raise RuntimeError("Failed to set exposure time; unsupported property name.")
+
+    def _configure_gain(self, gain: int) -> None:
+        """Configure camera gain."""
+        if self._source is None:
+            raise RuntimeError("Camera not initialized.")
+
         # tcambin is a GstBin; query child implementing Tcam.PropertyProvider
         provider = None
         Gst = self._Gst
@@ -189,29 +324,30 @@ class CameraWorker(QObject):
                 pass
 
         if provider is None or not hasattr(provider, 'set_tcam_property'):
-            raise RuntimeError("TIS property provider not available. Check tiscamera installation.")
-
-        # Disable auto exposure, then set manual exposure time in microseconds
+            print(f"[WARN] TIS property provider not available for gain. Gain may not be supported.")
+            return
+        
+        # Disable auto gain
         try:
-            provider.set_tcam_property("Exposure Auto", False)
+            provider.set_tcam_property("Gain Auto", False)
         except Exception:
-            # Some older stacks might use different naming
             try:
-                provider.set_tcam_property("Exposure_Auto", False)
-            except Exception as e:
-                raise RuntimeError(f"Failed to disable auto exposure: {e}")
-
-        # Try common property names for exposure time (µs)
-        exposure_set = False
-        for name in ("Exposure Time (us)", "ExposureTime", "Exposure Time"):
+                provider.set_tcam_property("Gain_Auto", False)
+            except Exception:
+                pass  # Some cameras don't have auto gain
+        
+        # Try common property names for gain
+        gain_set = False
+        for name in ("Gain", "Gain (dB)", "Gain (dB/100)", "GainValue"):
             try:
-                provider.set_tcam_property(name, int(exposure_us))
-                exposure_set = True
+                provider.set_tcam_property(name, int(gain))
+                gain_set = True
                 break
             except Exception:
                 continue
-        if not exposure_set:
-            raise RuntimeError("Failed to set exposure time; unsupported property name.")
+        if not gain_set:
+            # Gain might not be available on all cameras, so don't raise error
+            print(f"[WARN] Could not set gain to {gain}; property may not be available")
 
     @Slot()
     def initialize(self):
@@ -245,12 +381,19 @@ class CameraWorker(QObject):
 
             self._pipeline = pipeline
 
-            # Configure exposure after pipeline is live
+            # Configure exposure and gain after pipeline is live
             try:
                 self._configure_exposure(self.exposure_us)
             except Exception as e:
                 # Not fatal for initialization; report but continue
                 self._emit_error(f"Exposure setup warning: {e}")
+            
+            try:
+                if self.gain > 0:
+                    self._configure_gain(self.gain)
+            except Exception as e:
+                # Not fatal for initialization; report but continue
+                self._emit_error(f"Gain setup warning: {e}")
 
             self.ready.emit()
         except Exception as e:
@@ -303,10 +446,23 @@ class CameraWorker(QObject):
     @Slot(int)
     def set_exposure(self, exposure_us: int):
         try:
+            print(f"[INFO] Setting exposure to {exposure_us} µs")
             self._configure_exposure(int(exposure_us))
             self.exposure_us = int(exposure_us)
+            print(f"[INFO] Exposure set successfully to {exposure_us} µs")
         except Exception as e:
-            self._emit_error(f"Failed to set exposure: {e}")
+            error_msg = f"Failed to set exposure: {e}"
+            print(f"[ERROR] {error_msg}")
+            self._emit_error(error_msg)
+
+    @Slot(int)
+    def set_gain(self, gain: int):
+        """Set camera gain."""
+        try:
+            self._configure_gain(int(gain))
+            self.gain = int(gain)
+        except Exception as e:
+            self._emit_error(f"Failed to set gain: {e}")
 
     @Slot()
     def shutdown(self):
